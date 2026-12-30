@@ -185,8 +185,32 @@ void main() {
       final output = File('${dir.path}/received.txt');
       await ftp.downloadFile('demo.txt', output);
       expect(await output.readAsBytes(), utf8.encode('hello'));
+      final next = File('${dir.path}/next.txt');
+      await ftp.downloadFile('demo.txt', next);
+      expect(await next.readAsBytes(), utf8.encode('hello'));
     } finally {
       await ftp.disconnect();
     }
   });
+
+  for (final action in ['disconnect', 'new login']) {
+    test('$action revokes a pending download promptly', () async {
+      await command('USER sender1', 331);
+      await command('PASS temporary1', 230);
+      await command('EPSV', 229);
+      await command('RETR demo.txt', 150);
+      if (action == 'disconnect') {
+        socket.destroy();
+      } else {
+        await command('USER sender1', 331);
+        await command('PASS temporary1', 230);
+        await command('RETR demo.txt', 425);
+        await command('QUIT', 221);
+      }
+      for (var i = 0; i < 50 && server.activeClients > 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(server.activeClients, 0);
+    });
+  }
 }

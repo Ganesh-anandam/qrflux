@@ -146,7 +146,7 @@ class _ClientSession {
   String? enteredUser;
   ServerSocket? pasvServer;
   Socket? dataSocket;
-  Completer<Socket>? dataSocketCompleter;
+  Completer<Socket?>? dataSocketCompleter;
 
   _ClientSession({required this.server, required this.socket});
 
@@ -175,6 +175,25 @@ class _ClientSession {
     } catch (_) {}
   }
 
+  // Keep control events responsive while a file or listing is in flight.
+  Future<void>? _transfer;
+
+  Future<void> _runData(Future<void> Function() operation) async {
+    try {
+      await operation();
+    } catch (_) {
+      if (isAuthenticated) _send('426 Transfer aborted');
+    } finally {
+      _transfer = null;
+    }
+  }
+
+  Future<void> _revoke() async {
+    _setAuthenticated(false);
+    await _closePasv();
+    await _transfer;
+  }
+
   Future<void> _handleLine(String rawLine) async {
     if (rawLine.isEmpty) return;
     final space = rawLine.indexOf(' ');
@@ -188,10 +207,18 @@ class _ClientSession {
       return;
     }
 
+    if (_transfer != null && !{'USER', 'PASS', 'QUIT'}.contains(command)) {
+      if (dataSocketCompleter != null) {
+        _send('450 Transfer in progress');
+        return;
+      }
+      // A fast receiver can request the next file just after 226 while the
+      // previous listener is still closing. Finish cleanup before rebinding.
+      await _transfer;
+    }
     switch (command) {
       case 'USER':
-        _setAuthenticated(false);
-        await _closePasv();
+        await _revoke();
         enteredUser = argument;
         _send('331 Password required');
         break;
@@ -202,8 +229,11 @@ class _ClientSession {
             enteredUser == server.username &&
             argument == server.password;
         enteredUser = null;
-        _setAuthenticated(valid);
-        if (!valid) await _closePasv();
+        if (valid) {
+          _setAuthenticated(true);
+        } else {
+          await _revoke();
+        }
         _send(valid ? '230 User logged in, proceed' : '530 Login failed');
         break;
 
@@ -255,12 +285,12 @@ class _ClientSession {
         break;
 
       case 'RETR':
-        await _handleRetr(argument);
+        _transfer = _runData(() => _handleRetr(argument));
         break;
 
       case 'LIST':
       case 'NLST':
-        await _handleList();
+        _transfer = _runData(_handleList);
         break;
 
       case 'QUIT':
@@ -279,7 +309,7 @@ class _ClientSession {
     try {
       pasvServer = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
       final pasvPort = pasvServer!.port;
-      dataSocketCompleter = Completer<Socket>();
+      dataSocketCompleter = Completer<Socket?>();
 
       pasvServer!.listen((incoming) {
         final pending = dataSocketCompleter;
@@ -308,7 +338,7 @@ class _ClientSession {
     try {
       pasvServer = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
       final pasvPort = pasvServer!.port;
-      dataSocketCompleter = Completer<Socket>();
+      dataSocketCompleter = Completer<Socket?>();
 
       pasvServer!.listen((incoming) {
         final pending = dataSocketCompleter;
@@ -338,6 +368,7 @@ class _ClientSession {
 
     try {
       final dSocket = await dataSocketCompleter!.future.timeout(const Duration(seconds: 10));
+      if (dSocket == null || !isAuthenticated) return;
       final buffer = StringBuffer();
       for (final f in server._filesByName.values) {
         buffer.write('-rw-r--r-- 1 owner group ${f.size} Jan 01 00:00 ${f.name}\r\n');
@@ -346,9 +377,9 @@ class _ClientSession {
       await dSocket.flush();
       await dSocket.close();
       dSocket.destroy();
-      _send('226 Transfer complete');
+      if (isAuthenticated) _send('226 Transfer complete');
     } catch (e) {
-      _send('426 Connection closed; transfer aborted');
+      if (isAuthenticated) _send('426 Connection closed; transfer aborted');
     } finally {
       await _closePasv();
     }
@@ -363,7 +394,9 @@ class _ClientSession {
     }
 
     final physicalFile = File(fileItem.path);
-    if (!await physicalFile.exists()) {
+    final exists = await physicalFile.exists();
+    if (!isAuthenticated) return;
+    if (!exists) {
       _send('550 Physical file missing on disk: ${fileItem.name}');
       await _closePasv();
       return;
@@ -384,6 +417,7 @@ class _ClientSession {
         onTimeout: () => throw TimeoutException('Client did not connect to data port in time'),
       );
 
+      if (dSocket == null || !isAuthenticated) return;
       final stopwatch = Stopwatch()..start();
       var transferred = 0;
       var lastReportTime = 0;
@@ -423,6 +457,7 @@ class _ClientSession {
       await Future.delayed(const Duration(milliseconds: 120));
       dSocket = null;
 
+      if (!isAuthenticated) return;
       // Final progress notification
       server.onProgress?.call(
         filename: fileItem.name,
@@ -434,27 +469,28 @@ class _ClientSession {
       server.onTransferComplete?.call();
 
       // Send 226 ONLY after all data is completely transmitted
-      _send('226 Transfer complete');
+      if (isAuthenticated) _send('226 Transfer complete');
       server._log('Successfully transferred ${fileItem.name} ($transferred bytes)');
     } catch (e, stack) {
       server._log('Error during RETR ${fileItem.name}: $e\n$stack');
       try {
         dSocket?.destroy();
       } catch (_) {}
-      _send('426 Transfer aborted: $e');
+      if (isAuthenticated) _send('426 Transfer aborted: $e');
     } finally {
       await _closePasv();
     }
   }
 
   Future<void> _closePasv() async {
-    try {
-      await pasvServer?.close();
-    } catch (_) {}
+    final listener = pasvServer;
+    final pending = dataSocketCompleter;
     pasvServer = null;
+    dataSocketCompleter = null;
+    if (pending != null && !pending.isCompleted) pending.complete(null);
     dataSocket?.destroy();
     dataSocket = null;
-    dataSocketCompleter = null;
+    await listener?.close();
   }
 
   Future<void> close() async {
