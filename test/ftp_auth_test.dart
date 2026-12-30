@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:smart_file_transfer/models/qr_payload.dart';
+import 'package:smart_file_transfer/services/ftp/ftp_client_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_file_transfer/services/ftp/stream_ftp_server.dart';
 
@@ -108,4 +110,64 @@ void main() {
     await command('PASS incorrect', 530);
     expect(logs.join(), isNot(contains('incorrect')));
   });
+
+  test('only authenticated peers update sender connection count', () async {
+    expect(server.activeClients, 0);
+    await command('USER sender1', 331);
+    await command('PASS wrong', 530);
+    expect(counts, isEmpty);
+    await command('USER sender1', 331);
+    await command('PASS temporary1', 230);
+    expect(server.activeClients, 1);
+    await command('QUIT', 221);
+    await replies.moveNext().timeout(const Duration(seconds: 4));
+    expect(counts, [1, 0]);
+    expect(server.activeClients, 0);
+  });
+
+  test(
+    'receiver explains login rejection without exposing credentials',
+    () async {
+      final client = FtpClientService();
+      final payload = QrPayload.fromMap({
+        'host': '127.0.0.1',
+        'port': port,
+        'user': 'sender1',
+        'pass': 'invalid',
+        'files': [
+          {'name': 'demo.txt', 'size': 5},
+        ],
+      });
+      String? message;
+      final success = await client.downloadBatch(
+        payload: payload,
+        onProgress: (p) {
+          if (p.hasError) message = p.errorMessage;
+        },
+      );
+      expect(success, isFalse);
+      expect(message, 'Pairing failed. Scan the QR code again.');
+      expect(client.lastErrorMessage, message);
+    },
+  );
+
+  test(
+    'receiver keeps network failures distinct from login rejection',
+    () async {
+      await server.stop();
+      final client = FtpClientService();
+      final payload = QrPayload.fromMap({
+        'host': '127.0.0.1',
+        'port': port,
+        'files': [
+          {'name': 'demo.txt', 'size': 5},
+        ],
+      });
+      expect(
+        await client.downloadBatch(payload: payload, onProgress: (_) {}),
+        isFalse,
+      );
+      expect(client.lastErrorMessage, contains('Wi-Fi'));
+    },
+  );
 }

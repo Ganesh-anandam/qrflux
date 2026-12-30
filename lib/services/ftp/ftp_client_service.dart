@@ -217,10 +217,11 @@ class FtpClientService {
         str.contains('timeout')) {
       return 'Could not connect to the other device. Make sure both devices are nearby and connected to the same Wi-Fi or Hotspot.';
     }
-    if (str.contains('auth') ||
+    if (str.contains('530 ') ||
+        str.contains('auth') ||
         str.contains('credential') ||
         str.contains('login')) {
-      return 'Connection rejected: Session credentials invalid or expired.';
+      return 'Pairing failed. Scan the QR code again.';
     }
     if (str.contains('permission') || str.contains('access denied')) {
       return 'Storage permission denied. Please grant storage access to save files.';

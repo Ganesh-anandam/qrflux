@@ -57,7 +57,7 @@ class StreamFtpServer {
           }
         };
 
-  int get activeClients => _sessions.length;
+  int get activeClients => _sessions.where((s) => s.isAuthenticated).length;
 
   void _log(String msg) {
     onLog?.call('[StreamFTP] $msg');
@@ -91,12 +91,10 @@ class StreamFtpServer {
     );
     _sessions.add(session);
     _log('Client connected from ${controlSocket.remoteAddress.address}:${controlSocket.remotePort}. Total clients: ${_sessions.length}');
-    onClientsChanged?.call(_sessions.length);
 
     session.start().then((_) {
       _sessions.remove(session);
       _log('Client session ended. Remaining clients: ${_sessions.length}');
-      onClientsChanged?.call(_sessions.length);
     });
   }
 
@@ -136,7 +134,15 @@ class _ClientSession {
   late final StreamSubscription _subscription;
   final Completer<void> _doneCompleter = Completer<void>();
 
-  bool isAuthenticated = false;
+  bool _authenticated = false;
+  bool get isAuthenticated => _authenticated;
+
+  void _setAuthenticated(bool value) {
+    if (_authenticated == value) return;
+    _authenticated = value;
+    server.onClientsChanged?.call(server.activeClients);
+  }
+
   String? enteredUser;
   ServerSocket? pasvServer;
   Socket? dataSocket;
@@ -184,7 +190,7 @@ class _ClientSession {
 
     switch (command) {
       case 'USER':
-        isAuthenticated = false;
+        _setAuthenticated(false);
         await _closePasv();
         enteredUser = argument;
         _send('331 Password required');
@@ -196,7 +202,7 @@ class _ClientSession {
             enteredUser == server.username &&
             argument == server.password;
         enteredUser = null;
-        isAuthenticated = valid;
+        _setAuthenticated(valid);
         if (!valid) await _closePasv();
         _send(valid ? '230 User logged in, proceed' : '530 Login failed');
         break;
@@ -460,6 +466,7 @@ class _ClientSession {
   }
 
   void _cleanup() {
+    _setAuthenticated(false);
     _subscription.cancel();
     _closePasv();
     if (!_doneCompleter.isCompleted) {
