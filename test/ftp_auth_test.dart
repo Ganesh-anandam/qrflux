@@ -1,0 +1,111 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:smart_file_transfer/services/ftp/stream_ftp_server.dart';
+
+void main() {
+  late StreamFtpServer server;
+  late Socket socket;
+  late StreamIterator<String> replies;
+  late int port;
+  late Directory dir;
+  final logs = <String>[];
+  final counts = <int>[];
+
+  Future<String> read() async {
+    expect(
+      await replies.moveNext().timeout(const Duration(seconds: 4)),
+      isTrue,
+    );
+    return replies.current;
+  }
+
+  Future<void> command(String line, int expected) async {
+    socket.write('$line\r\n');
+    expect(await read(), startsWith('$expected '));
+  }
+
+  setUp(() async {
+    logs.clear();
+    counts.clear();
+    dir = await Directory.systemTemp.createTemp('pairing');
+    final file = await File('${dir.path}/demo.txt').writeAsString('hello');
+    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    port = probe.port;
+    await probe.close();
+    server = StreamFtpServer(
+      port: port,
+      localIp: '127.0.0.1',
+      username: 'sender1',
+      password: 'temporary1',
+      files: [FtpTransferFile(name: 'demo.txt', path: file.path, size: 5)],
+      onLog: logs.add,
+      onClientsChanged: counts.add,
+    );
+    await server.start();
+    addTearDown(() async {
+      await server.stop();
+      await dir.delete(recursive: true);
+    });
+    socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+    replies = StreamIterator(
+      utf8.decoder.bind(socket).transform(const LineSplitter()),
+    );
+    addTearDown(() async {
+      socket.destroy();
+      await replies.cancel();
+    });
+    expect(await read(), startsWith('220 '));
+  });
+
+  test('credentials are required in order and must match exactly', () async {
+    await command('PASS temporary1', 530);
+    await command('USER other', 331);
+    await command('PASS temporary1', 530);
+    await command('USER sender1', 331);
+    await command('PASS incorrect', 530);
+    await command('USER sender1', 331);
+    await command('PASS temporary1 ', 530);
+    await command('SIZE demo.txt', 530);
+  });
+
+  test('metadata and file commands require pairing', () async {
+    for (final line in [
+      'SIZE demo.txt',
+      'LIST',
+      'NLST',
+      'PASV',
+      'EPSV',
+      'RETR demo.txt',
+    ]) {
+      await command(line, 530);
+    }
+  });
+
+  test(
+    'new identity revokes file access and the previous data channel',
+    () async {
+      await command('USER sender1', 331);
+      await command('PASS temporary1', 230);
+      await command('SIZE demo.txt', 213);
+      await command('PASV', 227);
+      await command('USER sender1', 331);
+      await command('SIZE demo.txt', 530);
+      await command('PASS temporary1', 230);
+      await command('RETR demo.txt', 425);
+      await command('PASS incorrect', 530);
+      await command('SIZE demo.txt', 530);
+    },
+  );
+
+  test('logs exclude credentials on success and failure', () async {
+    await command('USER sender1', 331);
+    await command('PASS temporary1', 230);
+    expect(logs.join(), isNot(contains('temporary1')));
+    expect(logs.join(), isNot(contains('sender1')));
+    await command('PASS incorrect', 530);
+    expect(logs.join(), isNot(contains('incorrect')));
+  });
+}

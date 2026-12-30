@@ -149,8 +149,8 @@ class _ClientSession {
     _send('220 QR Transfer Direct Engine Ready');
 
     final lineSplitter = utf8.decoder.bind(socket).transform(const LineSplitter());
-    _subscription = lineSplitter.listen(
-      _handleLine,
+    _subscription = lineSplitter.asyncMap(_handleLine).listen(
+      (_) {},
       onError: (e) {
         server._log('Session socket error: $e');
         _cleanup();
@@ -164,30 +164,41 @@ class _ClientSession {
 
   void _send(String response) {
     try {
-      server._log('<- $response');
+      server._log('FTP reply: ${response.substring(0, 3)}');
       socket.write('$response\r\n');
     } catch (_) {}
   }
 
   Future<void> _handleLine(String rawLine) async {
-    final line = rawLine.trim();
-    if (line.isEmpty) return;
-    server._log('-> $line');
+    if (rawLine.isEmpty) return;
+    final space = rawLine.indexOf(' ');
+    final command = (space < 0 ? rawLine : rawLine.substring(0, space)).toUpperCase();
+    final argument = space < 0 ? '' : rawLine.substring(space + 1);
 
-    final parts = line.split(' ');
-    final command = parts[0].toUpperCase();
-    final argument = parts.length > 1 ? parts.sublist(1).join(' ').trim() : '';
+    // Only negotiation and login commands are public. Never log arguments.
+    const publicCommands = {'USER', 'PASS', 'AUTH', 'FEAT', 'SYST', 'NOOP', 'QUIT'};
+    if (!isAuthenticated && !publicCommands.contains(command)) {
+      _send('530 Login required');
+      return;
+    }
 
     switch (command) {
       case 'USER':
+        isAuthenticated = false;
+        await _closePasv();
         enteredUser = argument;
-        _send('331 Password required for $argument');
+        _send('331 Password required');
         break;
 
       case 'PASS':
-        // Authenticate peer for active local session
-        isAuthenticated = true;
-        _send('230 User logged in, proceed');
+        final valid = server.username.isNotEmpty &&
+            server.password.isNotEmpty &&
+            enteredUser == server.username &&
+            argument == server.password;
+        enteredUser = null;
+        isAuthenticated = valid;
+        if (!valid) await _closePasv();
+        _send(valid ? '230 User logged in, proceed' : '530 Login failed');
         break;
 
       case 'AUTH':
@@ -265,9 +276,14 @@ class _ClientSession {
       dataSocketCompleter = Completer<Socket>();
 
       pasvServer!.listen((incoming) {
-        if (!dataSocketCompleter!.isCompleted) {
-          dataSocketCompleter!.complete(incoming);
+        final pending = dataSocketCompleter;
+        if (!isAuthenticated || pending == null || pending.isCompleted ||
+            incoming.remoteAddress != socket.remoteAddress) {
+          incoming.destroy();
+          return;
         }
+        dataSocket = incoming;
+        pending.complete(incoming);
       });
 
       // Format IP and Port: (h1,h2,h3,h4,p1,p2)
@@ -289,9 +305,14 @@ class _ClientSession {
       dataSocketCompleter = Completer<Socket>();
 
       pasvServer!.listen((incoming) {
-        if (!dataSocketCompleter!.isCompleted) {
-          dataSocketCompleter!.complete(incoming);
+        final pending = dataSocketCompleter;
+        if (!isAuthenticated || pending == null || pending.isCompleted ||
+            incoming.remoteAddress != socket.remoteAddress) {
+          incoming.destroy();
+          return;
         }
+        dataSocket = incoming;
+        pending.complete(incoming);
       });
 
       _send('229 Entering Extended Passive Mode (|||$pasvPort|)');
@@ -425,6 +446,8 @@ class _ClientSession {
       await pasvServer?.close();
     } catch (_) {}
     pasvServer = null;
+    dataSocket?.destroy();
+    dataSocket = null;
     dataSocketCompleter = null;
   }
 
