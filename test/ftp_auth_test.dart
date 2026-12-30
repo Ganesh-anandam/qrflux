@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:smart_file_transfer/models/qr_payload.dart';
 import 'package:smart_file_transfer/services/ftp/ftp_client_service.dart';
+import 'package:ftpconnect/ftpconnect.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_file_transfer/services/ftp/stream_ftp_server.dart';
 
@@ -170,4 +171,22 @@ void main() {
       expect(client.lastErrorMessage, contains('Wi-Fi'));
     },
   );
+
+  test('Android FTPConnect reads the selected file byte for byte', () async {
+    final ftp = FTPConnect(
+      '127.0.0.1',
+      port: port,
+      user: 'sender1',
+      pass: 'temporary1',
+      timeout: 5,
+    );
+    expect(await ftp.connect(), isTrue);
+    try {
+      final output = File('${dir.path}/received.txt');
+      await ftp.downloadFile('demo.txt', output);
+      expect(await output.readAsBytes(), utf8.encode('hello'));
+    } finally {
+      await ftp.disconnect();
+    }
+  });
 }
